@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: "40 3 * * *"
   workflow_dispatch:
+    inputs:
+      record_perf_baseline:
+        description: "Record ci/perf-baseline-linux.json on this runner and upload it as an artifact"
+        type: boolean
+        default: false
 
 concurrency:
   group: evaluation-${{ github.ref }}
@@ -52,7 +57,25 @@ jobs:
       #     --baseline ci/perf-baseline-linux.json
       # then commit ci/perf-baseline-linux.json. Absolute budgets from that
       # file (its `budgets` object is the single source) apply either way.
+      # Recording mode for that first Linux baseline: a dispatch with
+      # `record_perf_baseline` writes the file on this runner and uploads it,
+      # instead of gating against a baseline that cannot exist yet. The gate is
+      # skipped in that mode so one run does not both record and compare.
+      - name: Record the Linux perf baseline
+        if: ${{ inputs.record_perf_baseline }}
+        env:
+          MN_BIN: ./target/release/memnoth
+        run: python3 scripts/perf-budget.py --write --baseline ci/perf-baseline-linux.json
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.record_perf_baseline }}
+        with:
+          name: perf-baseline-linux
+          path: ci/perf-baseline-linux.json
+          if-no-files-found: error
+
       - name: Perf budget gate (W12-05)
+        if: ${{ !inputs.record_perf_baseline }}
         env:
           MN_BIN: ./target/release/memnoth
         run: python3 scripts/perf-budget.py --check --strict-platform --baseline ci/perf-baseline-linux.json
