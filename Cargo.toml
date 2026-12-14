@@ -116,7 +116,10 @@ vt100 = "0.15"
 # punctuation render correctly in conhost as well as ConPTY.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Console",
+    "Win32_System_JobObjects",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 [workspace]

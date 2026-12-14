@@ -2720,6 +2720,9 @@ impl<'a> Toolbox<'a> {
         // children behind, and a live compiler after a timeout is a locked
         // binary that breaks the next build.
         let pid = child.id();
+        // One kill group per command: the job object on Windows, the
+        // process group (set above) on unix.
+        let group = KillGroup::for_child(&child);
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watching = finished.clone();
         // The watchdog also carries the turn's cancellation token: a cancel
@@ -2737,12 +2740,12 @@ impl<'a> Toolbox<'a> {
                     .as_ref()
                     .is_some_and(|token| token.is_cancelled())
                 {
-                    kill_tree(pid);
+                    group.kill(pid);
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            kill_tree(pid);
+            group.kill(pid);
         });
         let output = child
             .wait_with_output()
@@ -3655,34 +3658,125 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
     }
 }
 
-/// Kill a process and everything it started.
+/// The way to kill one `run_command` child and everything it started.
 ///
-/// `taskkill /T` on Windows and a process-group kill on unix, so a timing-out
-/// check cannot leave a compiler holding the workspace's binaries.
-fn kill_tree(pid: u32) {
+/// On unix that is the process group the child leads; on Windows it is a job
+/// object the child is placed in at spawn. The job matters because
+/// `taskkill /T` walks the parent chain: when the shell dies first it can
+/// miss the grandchildren, and one surviving grandchild holds the stdout
+/// pipe open, so the caller waits for that grandchild to finish on its own
+/// schedule — a cancelled `ping` still blocked for its full 30 seconds on
+/// the CI runners. Terminating the job cannot miss them. `taskkill` stays as
+/// the fallback for the case where the OS refuses the job.
+#[derive(Clone)]
+struct KillGroup {
     #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    job: Option<std::sync::Arc<windows_job::Job>>,
+}
+
+impl KillGroup {
+    /// Put one freshly spawned child in its own kill group.
+    fn for_child(child: &std::process::Child) -> Self {
+        #[cfg(windows)]
+        let group = KillGroup {
+            job: windows_job::Job::for_child(child).map(std::sync::Arc::new),
+        };
+        #[cfg(unix)]
+        let group = {
+            let _ = child;
+            KillGroup {}
+        };
+        group
     }
-    #[cfg(unix)]
-    {
-        // The child was spawned as its own process-group leader, so the
-        // negative pid targets the whole group. The plain-pid kill is the
-        // fallback for a child that somehow kept our group.
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &format!("-{pid}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+
+    /// Kill the child and everything it started.
+    ///
+    /// Swallows every failure: this runs from the watchdog, where there is
+    /// nowhere to report a process that was already gone.
+    fn kill(&self, pid: u32) {
+        #[cfg(windows)]
+        {
+            if let Some(job) = &self.job {
+                job.terminate();
+                return;
+            }
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(unix)]
+        {
+            // The child was spawned as its own process-group leader, so the
+            // negative pid targets the whole group. The plain-pid kill is the
+            // fallback for a child that somehow kept our group.
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &format!("-{pid}")])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// The job object that holds one `run_command` child on Windows.
+///
+/// Only the handle is owned here. No limit is set, so closing it leaves the
+/// child's descendants alone: a finished command's background processes keep
+/// running, as before. The job is terminated only when the watchdog decides
+/// the command must die.
+#[cfg(windows)]
+mod windows_job {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+    };
+
+    pub struct Job(HANDLE);
+
+    // A job handle is not thread-bound state: killing the job from the
+    // watchdog thread is the whole point of holding it.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        /// Put a child in a new, unnamed job.
+        ///
+        /// `None` when the OS refuses — a process already inside a job that
+        /// does not allow nesting — so the caller falls back to `taskkill`.
+        pub fn for_child(child: &std::process::Child) -> Option<Self> {
+            // No attributes and no name: a private job object.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let job = Job(handle);
+            let assigned =
+                unsafe { AssignProcessToJobObject(handle, child.as_raw_handle() as HANDLE) };
+            if assigned == 0 {
+                // Dropping closes the handle, so the refusal leaks nothing.
+                return None;
+            }
+            Some(job)
+        }
+
+        /// Terminate every process in the job, grandchildren included.
+        pub fn terminate(&self) {
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
     }
 }
 
