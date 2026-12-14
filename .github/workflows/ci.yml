@@ -474,6 +474,12 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
+      # One slice at a time. The macOS pool here hands out a single runner, so
+      # all three slices queued together and the two that did not reach the
+      # runner within fifteen minutes were cancelled on every run. Waiting in
+      # line takes longer than running in parallel and is what actually gets
+      # all three slices through.
+      max-parallel: 1
       matrix:
         include:
           - os: macos-15-intel
