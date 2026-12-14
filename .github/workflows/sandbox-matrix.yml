@@ -50,7 +50,10 @@ jobs:
         include:
           - os: ubuntu-latest
             claims: "escape-corpus,selftest-parity,approval-latency"
-          - os: macos-latest
+          # Intel, like every other macOS job in this repo: the arm64
+          # `macos-latest` label never got a runner here and the job was
+          # cancelled after fifteen minutes of queueing on every run.
+          - os: macos-15-intel
             claims: "escape-corpus,selftest-parity,approval-latency"
           - os: windows-latest
             claims: "escape-corpus,selftest-parity,approval-latency"
