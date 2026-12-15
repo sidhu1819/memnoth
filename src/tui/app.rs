@@ -496,6 +496,19 @@ pub enum Parsed {
     RewindOverlay,
     /// `/checkpoints`: the rows `/checkpoint` wrote, and the one to restore.
     CheckpointsOverlay,
+    /// `/dreaming [json]`: pending dream drafts from the dreaming core's
+    /// receipt. `None` is the bare command: a usage note, not fake rows,
+    /// because the core keeps no draft store to list.
+    DreamingOverlay(Option<String>),
+    /// `/inbox [json]`: inferred memories awaiting a decision, from the
+    /// supplied inbox JSON. Decisions draft a `/review-inbox` line.
+    InboxOverlay(Option<String>),
+    /// `/mission [json]`: running / queued / needs-you lanes. Bare, the
+    /// lanes come from the live session roster; with JSON, from the
+    /// mission-board core over the supplied items.
+    MissionOverlay(Option<String>),
+    /// `/audit` with no subcommand: chain status and the tail of the trail.
+    AuditOverlay,
     /// `/palette`: the same command list as ctrl-k, opened by name.
     PaletteOverlay,
     /// `/onboarding`: the five-stage tour, replayed with the current state and
@@ -524,10 +537,12 @@ pub enum Parsed {
     /// A true statement that is not an error: e.g. a long-running server that
     /// belongs in its own terminal. Shown as an info entry, not a failure.
     Info(String),
-    /// A real CLI verb with no inline session implementation. It resolves
-    /// instead of being `Unknown`, but the honest answer points to a terminal.
-    /// Distinct from `Info` so the command projection can tell a documented
-    /// verb from one the session actually runs.
+    /// A registered CLI verb this line could not build even through the
+    /// clap fallback (see `cli_fallback_verb`): a required argument is
+    /// missing, or the flags are mistyped. It resolves instead of being
+    /// `Unknown`, and the honest answer points at a terminal. Distinct
+    /// from `Info` so the command projection can tell a documented verb
+    /// from one this line could not run.
     TerminalVerb(String),
     /// `/login`: start the cloud device flow on a worker thread.
     Login,
@@ -4965,6 +4980,73 @@ fn is_registered_verb_head(head: &str) -> bool {
         .contains(head)
 }
 
+/// One matching pair of surrounding quotes, removed.
+fn strip_one_quote_layer(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 {
+        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+        if (first == b'\'' || first == b'"') && first == last {
+            return &text[1..text.len() - 1];
+        }
+    }
+    text
+}
+
+/// Build a registered verb the session has no inline arm for, through the
+/// same clap tree `mn <verb> ...` parses on the command line.
+///
+/// Two argv shapes are tried, in order: the typed words, which is what
+/// flag-style verbs (`/team-pack build --name …`) need; and the whole
+/// remainder as one argument, which is what a JSON verb typed with spaces
+/// (`/ambient-consent {"action": "list"}`) needs — word-splitting would
+/// hand clap two positionals and refuse it. One matching quote layer is
+/// stripped from the single-argument shape, so the shell habit of quoting
+/// the JSON survives typing it here.
+///
+/// The parse runs on a 32 MiB-stack thread, like the startup parses in
+/// `crate`: building the whole clap tree can overflow a small test or UI
+/// stack, and a failure to spawn or a panic there reads as "does not
+/// parse", never as a crash of the session. `try_parse_from` never prints
+/// or exits, so a `--help` typed in the session is just a failed parse.
+fn cli_fallback_verb(head: &str, args: &[String], remainder: &str) -> Option<Verb> {
+    let mut candidates: Vec<Vec<String>> = Vec::new();
+    let mut word_split = vec!["mn".to_string(), head.to_string()];
+    word_split.extend(args.iter().cloned());
+    candidates.push(word_split);
+    if !remainder.is_empty() {
+        let joined = vec![
+            "mn".to_string(),
+            head.to_string(),
+            strip_one_quote_layer(remainder).to_string(),
+        ];
+        if candidates.first() != Some(&joined) {
+            candidates.push(joined);
+        }
+    }
+    std::thread::Builder::new()
+        .name("tui-cli-fallback".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            use clap::Parser;
+            candidates.into_iter().find_map(|argv| {
+                let verb = crate::cli::Cli::try_parse_from(argv).ok()?.verb?;
+                // Verbs that own the screen or never return already have
+                // inline arms answering them as `Info` (serve, watch, acp,
+                // the session picker). The fallback must never park one on
+                // the verb worker, where it would hold the one verb slot
+                // until the session is quit.
+                let terminal_bound = matches!(
+                    verb,
+                    Verb::Serve(_) | Verb::Watch(_) | Verb::Acp(_) | Verb::Session(_)
+                );
+                (!terminal_bound).then_some(verb)
+            })
+        })
+        .ok()?
+        .join()
+        .ok()?
+}
+
 /// Parse one submitted line.
 pub fn parse_line(raw: &str) -> Parsed {
     parse_line_inner(raw, true)
@@ -5046,6 +5128,15 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         "diff" => Parsed::DiffOverlay,
         "rewind" => Parsed::RewindOverlay,
         "checkpoints" => Parsed::CheckpointsOverlay,
+        // The JSON surfaces join every remaining word: the argument is one
+        // JSON value typed with spaces, and the overlay strips one
+        // surrounding quote layer before parsing it.
+        "dreaming" => Parsed::DreamingOverlay((!args.is_empty()).then(|| args.join(" "))),
+        "inbox" => Parsed::InboxOverlay((!args.is_empty()).then(|| args.join(" "))),
+        "mission" | "mission-board" => {
+            Parsed::MissionOverlay((!args.is_empty()).then(|| args.join(" ")))
+        }
+        "review-inbox" => parse_review_inbox(&args),
         "permissions" => Parsed::PermissionsOverlay,
         "feedback" => Parsed::FeedbackOverlay,
         "issue" | "bug" => Parsed::IssueOverlay,
@@ -5112,9 +5203,9 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         // Parsed variant (which would need a second dispatcher) is introduced.
         "evidence" => {
             let (_, positional) = split_flags(&args);
-            if positional.is_empty() {
-                return Parsed::Usage("usage: /evidence <subject>".to_string());
-            }
+            // Bare `/evidence` opens the surface empty: the overlay names
+            // the missing subject on screen rather than refusing the line,
+            // because the five pages still state what composes them.
             Parsed::Run(Verb::Evidence(crate::cli::EvidenceArgs {
                 subject: positional.join(" "),
             }))
@@ -5558,17 +5649,21 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
                 json: false,
             }),
         })),
-        // Hidden registry verbs have no inline session implementation, but the
-        // command list, completions and `/help` still name them. Answer with an
-        // honest pointer to the terminal instead of `Unknown`, so a documented
-        // command is never a dead end. `/session` is excluded above because
-        // `/sessions` is the one surface for conversations.
-        // A hidden registry verb has no inline session implementation, but the
-        // command list, completions and `/help` still name it. Resolve to a
-        // typed answer that points at the terminal instead of `Unknown`, so a
-        // documented command is never a dead end. `/session` stays deliberately
-        // unknown: `/sessions` is the one surface for conversations.
-        other if is_registered_verb_head(other) => Parsed::TerminalVerb(other.to_string()),
+        // A registered head with no inline arm above: build the verb
+        // through the clap tree `mn` itself parses, so tranche verbs run
+        // in the session through the ordinary `Parsed::Run` door (and its
+        // consent intercepts in `tui::submit`). Only a line clap cannot
+        // build — bare where an argument is required, or mistyped flags —
+        // resolves to `TerminalVerb`, the honest pointer to a terminal.
+        // `/session` stays unknown: it is excluded from the head set
+        // because `/sessions` is the one surface for conversations.
+        other if is_registered_verb_head(other) => {
+            let remainder = line[1 + other.len()..].trim();
+            match cli_fallback_verb(other, &args, remainder) {
+                Some(verb) => Parsed::Run(verb),
+                None => Parsed::TerminalVerb(other.to_string()),
+            }
+        }
         other => Parsed::Unknown(if suggest {
             unknown_command(other)
         } else {
@@ -5797,9 +5892,67 @@ fn parse_telemetry(args: &[String]) -> Parsed {
     }
 }
 
-/// `/audit` and its subcommands.
+/// `/review-inbox --action <a> --id <id> --inbox '<json>'` — the decision
+/// line the inbox surface drafts, and the terminal verb's own shape.
+///
+/// `--inbox` takes the rest of the line: the JSON may be typed with spaces,
+/// and word-splitting it into flags would shred it. `--flag=value` forms
+/// are accepted for the single-token fields.
+fn parse_review_inbox(args: &[String]) -> Parsed {
+    let usage = || {
+        Parsed::Usage(
+            "usage: /review-inbox --action approve|decline|undo --id <id> --inbox '<json>'"
+                .to_string(),
+        )
+    };
+    let (mut action, mut id, mut inbox) = (None, None, None);
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if let Some(value) = token.strip_prefix("--action=") {
+            action = Some(value.to_string());
+        } else if let Some(value) = token.strip_prefix("--id=") {
+            id = Some(value.to_string());
+        } else if token == "--action" {
+            action = args.get(index + 1).cloned();
+            index += 1;
+        } else if token == "--id" {
+            id = args.get(index + 1).cloned();
+            index += 1;
+        } else if token == "--inbox" {
+            inbox = Some(args[index + 1..].join(" "));
+            break;
+        } else if let Some(value) = token.strip_prefix("--inbox=") {
+            inbox = Some(
+                format!("{value} {}", args[index + 1..].join(" "))
+                    .trim()
+                    .to_string(),
+            );
+            break;
+        } else {
+            return usage();
+        }
+        index += 1;
+    }
+    let (Some(action), Some(id), Some(inbox)) = (action, id, inbox) else {
+        return usage();
+    };
+    if !["approve", "decline", "undo"].contains(&action.as_str()) || id.trim().is_empty() {
+        return usage();
+    }
+    let inbox = crate::tui::overlays::strip_one_quote_layer(inbox.trim()).to_string();
+    Parsed::Run(Verb::ReviewInbox(crate::cli::ReviewInboxArgs {
+        action,
+        id,
+        inbox,
+    }))
+}
+
+/// `/audit` and its subcommands. Bare `/audit` is the status surface; the
+/// subcommands keep answering as verbs in the transcript.
 fn parse_audit(args: &[String]) -> Parsed {
     match args.first().map(String::as_str) {
+        None => Parsed::AuditOverlay,
         Some("show") => Parsed::Run(Verb::Audit(AuditArgs {
             action: AuditCommand::Show(AuditShowArgs {
                 limit: 50,
@@ -10751,6 +10904,47 @@ fn every_registry_command_without_arguments_resolves() {
             spec.cli_path
         );
     }
+}
+
+#[test]
+fn tranche_verbs_run_through_the_clap_fallback() {
+    // The dominant tranche shape: one JSON argument, typed with spaces.
+    // Word-splitting would hand clap two positionals; the remainder is
+    // passed whole, so the JSON reaches the verb intact.
+    let Parsed::Run(Verb::AmbientConsent(args)) =
+        parse_line("/ambient-consent {\"action\": \"list\"}")
+    else {
+        panic!("`/ambient-consent {{...}}` must parse to a runnable verb, not a terminal pointer");
+    };
+    assert_eq!(args.input, "{\"action\": \"list\"}");
+
+    let Parsed::Run(Verb::ClaimGate(args)) = parse_line("/claim-gate {\"claims\":[]}") else {
+        panic!("`/claim-gate {{...}}` must parse to a runnable verb");
+    };
+    assert_eq!(args.input, "{\"claims\":[]}");
+
+    // Flag-style verbs parse word by word, exactly as `mn` parses them.
+    let Parsed::Run(Verb::TeamPack(args)) =
+        parse_line("/team-pack build --name cohort --owner owner-1")
+    else {
+        panic!("`/team-pack build …` must parse to a runnable verb");
+    };
+    assert!(
+        matches!(
+            &args.action,
+            crate::team_pack_verb::TeamPackAction::Build(build)
+                if build.name == "cohort" && build.owner == "owner-1"
+        ),
+        "the typed flags must reach the team-pack verb unchanged: {:?}",
+        args.action
+    );
+
+    // Bare, where the verb requires its JSON argument, clap refuses the
+    // line: the typed terminal pointer is the fallback, not `Unknown`.
+    assert!(
+        matches!(parse_line("/claim-gate"), Parsed::TerminalVerb(_)),
+        "a bare `/claim-gate` has no argument to run with"
+    );
 }
 
 #[test]

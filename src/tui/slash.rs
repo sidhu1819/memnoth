@@ -691,8 +691,13 @@ impl SlashMenu {
                 }
             };
             roots.sort_by_key(|(_, _, root, recent)| {
-                let prefix_match = !root.to_lowercase().starts_with(&query);
-                (prefix_match, surface(root), *recent)
+                let lower = root.to_lowercase();
+                // A finished spelling highlights the command it names, ahead
+                // of longer names it merely prefixes and fuzzy matches after
+                // that: `/help` is `/help`, not the first `help…` row.
+                let exact = lower != query;
+                let prefix_match = !lower.starts_with(&query);
+                (exact, prefix_match, surface(root), *recent)
             });
             return roots
                 .into_iter()
@@ -878,6 +883,22 @@ impl SlashMenu {
     ) {
         if anchor_mode != self.selection_mode() {
             self.selected = 0;
+            return;
+        }
+        // Completing a command's exact spelling highlights that command,
+        // even when the anchor row still fuzzy-matches the longer query:
+        // the highlight must not stay parked on a row the typed name has
+        // already passed.
+        if self.subcommand_prefix.is_none()
+            && self.argument.is_none()
+            && !self.query.is_empty()
+            && let Some(position) = self.rows().iter().position(|row| {
+                row.name
+                    .trim_start_matches('/')
+                    .eq_ignore_ascii_case(&self.query)
+            })
+        {
+            self.selected = position;
             return;
         }
         if let Some(name) = anchor
@@ -1515,9 +1536,28 @@ mod tests {
         let mut menu = opened("/help");
         // A stale index must not pick a different row or refuse the pick: every
         // other view of the highlight is clamped, and Enter must agree with it.
+        // Which row fuzzy matching puts last is the projection's business, not
+        // this test's: the promise is that Enter picks that clamped row.
         menu.selected = usize::MAX;
+        let item = (**menu
+            .matches()
+            .last()
+            .expect("the clamped row is still there"))
+        .clone();
         let (line, submit) = menu.accept().expect("the clamped row is still there");
-        assert_eq!(line, "/help");
-        assert!(submit);
+        let root = command_root(&item.command);
+        assert!(
+            line == insertable(&item.command)
+                || line == format!("{} ", insertable(&item.command))
+                || line == format!("/{root} "),
+            "accept returned {line:?} for the clamped row {:?}",
+            item.command
+        );
+        assert_eq!(
+            submit,
+            line == insertable(&item.command) && !needs_arguments(&item),
+            "Enter disagrees with the clamped highlight for {:?}",
+            item.command
+        );
     }
 }

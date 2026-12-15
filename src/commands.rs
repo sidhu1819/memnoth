@@ -3984,17 +3984,32 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         }
         Verb::Bench(args) => bench::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
         Verb::Help(args) => {
-            use clap::CommandFactory;
-
-            let mut root = crate::cli::Cli::command();
+            let mut root = crate::cli::root_command();
             let text = if args.all {
                 let registry = memnoth_command::build_p0_registry().build();
                 let mut rows: Vec<(String, bool, String)> = registry
                     .all()
                     .map(|spec| {
+                        // The `(hidden)` marker follows clap visibility, not
+                        // `slash.hidden`: that flag only says "not one of the
+                        // twelve public verbs", so feature verbs visible in
+                        // `--help` would otherwise be labelled hidden here.
+                        // A head clap cannot find falls back to no marker.
+                        let hidden = spec
+                            .cli_path
+                            .first()
+                            .map(|head| {
+                                if head == "skill" {
+                                    "skills"
+                                } else {
+                                    head.as_str()
+                                }
+                            })
+                            .and_then(|head| root.find_subcommand(head))
+                            .is_some_and(|subcommand| subcommand.is_hide_set());
                         (
                             spec.cli_path.join(" "),
-                            spec.slash.hidden,
+                            hidden,
                             spec.slash.description.clone(),
                         )
                     })

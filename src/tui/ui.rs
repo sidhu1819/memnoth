@@ -75,6 +75,32 @@ fn footer_hint(app: &App) -> String {
     {
         return "tab/] page · [ back · ↑↓ row · v detail · l/c/i jump · esc close".to_string();
     }
+    // The tranche surfaces own the same keys their in-window key line names;
+    // the footer repeats only what the top overlay actually does.
+    if app
+        .overlay_stack
+        .top_is(crate::tui::overlays::OverlayKind::Dreaming)
+    {
+        return "↑↓ row · pgup/pgdn jump · enter approve · esc close".to_string();
+    }
+    if app
+        .overlay_stack
+        .top_is(crate::tui::overlays::OverlayKind::Inbox)
+    {
+        return "↑↓ row · a approve · d decline · u undo · esc close".to_string();
+    }
+    if app
+        .overlay_stack
+        .top_is(crate::tui::overlays::OverlayKind::Mission)
+    {
+        return "↑↓ row · pgup/pgdn jump · r refresh · esc close".to_string();
+    }
+    if app
+        .overlay_stack
+        .top_is(crate::tui::overlays::OverlayKind::Audit)
+    {
+        return "↑↓ row · pgup/pgdn jump · r re-verify · esc close".to_string();
+    }
     // The memory surface (Ctrl+4) is still a title until a chain is composed.
     // Naming the command is honest; drawing a fake chain would not be.
     if app.surface == crate::tui::surface::Surface::Memory && !app.overlay_stack.has_overlay() {
@@ -3161,7 +3187,11 @@ mod tests {
         for i in 0..30 {
             app.push(EntryRole::Answer, format!("transcript filler {i}"));
         }
-        typed(&mut app, "/hel");
+        // `/feedb` is a prefix no other root fuzzy-matches, so the fixture
+        // still narrows to one row as the registry grows. (The full
+        // spelling would hide the row: an exact line needs no echo, and
+        // shorter ones like `/hel` or `/vaul` now match several roots.)
+        typed(&mut app, "/feedb");
         assert_eq!(app.slash.rows().len(), 1, "the fixture narrows to one root");
         let text = screen(&mut app, 100, 32);
         let lines: Vec<&str> = text.lines().collect();
@@ -3172,7 +3202,7 @@ mod tests {
             .expect("the composer top border renders");
         // The single match sits directly above that border...
         assert!(
-            lines[border_y - 1].contains("/help"),
+            lines[border_y - 1].contains("/feedback"),
             "the one match hugs the prompt box: {:?}",
             lines[border_y - 1]
         );
