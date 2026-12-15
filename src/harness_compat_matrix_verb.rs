@@ -1,4 +1,4 @@
-//! HA-58 — the wired report over `harness_compat_matrix`'s pure manifest core.
+//! Wave-6 HA-58 — the wired report over `harness_compat_matrix`'s pure manifest core.
 //!
 //! The core validates a hand-authored manifest and refuses to claim a live
 //! client run. This module turns that manifest into a checkable host × feature
@@ -18,6 +18,7 @@
 //! health probe.
 
 use anyhow::{Context, Result};
+use clap::Args;
 use serde_json::{Value, json};
 
 use crate::harness_compat_matrix as matrix;
@@ -45,14 +46,16 @@ pub const STATE_UNKNOWN: &str = "unknown";
 pub const STATE_SKEW: &str = "version-skew";
 
 /// Arguments for the compatibility report.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct CompatArgs {
     /// Protocol revision to evaluate host handshakes against. When `None` the
     /// manifest's modern default is shown but a documented legacy expectation
     /// is not treated as skew, because no explicit request was made.
+    #[arg(long = "protocol-version", value_name = "VERSION")]
     pub protocol_version: Option<String>,
     /// Restrict the matrix to the required first-wave hosts only. The default
     /// covers every host in the manifest, sorted by name.
+    #[arg(long = "required-only")]
     pub required_only: bool,
 }
 

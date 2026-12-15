@@ -369,6 +369,9 @@ jobs:
     env:
       # Test binaries do not need full DWARF; this cuts link time and disk.
       CARGO_PROFILE_TEST_DEBUG: "0"
+      # The clap registry tree can exceed libtest's default 2 MiB test-thread
+      # stack; give every test process room without changing any gate.
+      RUST_MIN_STACK: 67108864
     strategy:
       fail-fast: false
       matrix:
@@ -472,6 +475,9 @@ jobs:
     env:
       # Test binaries do not need full DWARF; this cuts link time and disk.
       CARGO_PROFILE_TEST_DEBUG: "0"
+      # The clap registry tree can exceed libtest's default 2 MiB test-thread
+      # stack; give every test process room without changing any gate.
+      RUST_MIN_STACK: 67108864
     strategy:
       fail-fast: false
       # One slice at a time. The macOS pool here hands out a single runner, so
@@ -581,6 +587,9 @@ jobs:
     env:
       # Test binaries do not need full DWARF; this cuts link time and disk.
       CARGO_PROFILE_TEST_DEBUG: "0"
+      # The clap registry tree can exceed libtest's default 2 MiB test-thread
+      # stack; give every test process room without changing any gate.
+      RUST_MIN_STACK: 67108864
     strategy:
       fail-fast: false
       matrix:
