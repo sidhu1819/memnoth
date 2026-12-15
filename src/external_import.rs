@@ -395,7 +395,7 @@ fn api_list_pages(
         if pages.len() as u64 >= hard_cap {
             break;
         }
-        if !pages.is_empty() && started.elapsed() > time_cap {
+        if !pages.is_empty() && started.elapsed() >= time_cap {
             break;
         }
         let url = api_list_url(base, namespace, kind, wire_cursor.as_deref());
@@ -605,7 +605,10 @@ fn run_api(
     let started = Instant::now();
 
     // A zero (or already spent) wall-clock budget admits no request at all.
-    if started.elapsed() > Duration::from_millis(budgets.max_time_ms) {
+    // The comparison is `>=`, not `>`: a zero budget means zero allowed, and
+    // on Windows the two clock reads often fall in the same tick, so
+    // `elapsed() > 0` is false there while a nanosecond clock makes it true.
+    if started.elapsed() >= Duration::from_millis(budgets.max_time_ms) {
         return finish_api(
             ctx,
             ApiFinish {

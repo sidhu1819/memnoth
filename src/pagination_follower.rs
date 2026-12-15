@@ -269,7 +269,9 @@ pub fn follow(pages: &[Page], budget: Budgets) -> Value {
     'walk: for (index, page) in pages.iter().enumerate() {
         let index = index as u64;
 
-        if started.elapsed() > time_cap {
+        // `>=`: a zero budget admits no page, including when the elapsed
+        // time reads as zero on a coarse clock (Windows).
+        if started.elapsed() >= time_cap {
             reason = "time-budget";
             stopped_at_page = Some(index);
             break;
